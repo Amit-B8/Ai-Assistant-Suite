@@ -1,14 +1,13 @@
-from src.services.pdf_service import extract_text_from_pdf
+from src.services.pdf_service import PDFError, extract_text_from_pdf
 from src.services.llm_service import generate_response
 
 def run_integration_pipeline():
     print("1. Extracting text from PDF...")
     # Make sure sample.pdf is in the main project folder
-    pdf_text = extract_text_from_pdf("sample.pdf") 
-    
-    # Check if the PDF extraction failed
-    if "Error reading PDF" in pdf_text:
-        print(pdf_text)
+    try:
+        pdf_text = extract_text_from_pdf("sample.pdf")
+    except PDFError as exc:
+        print(exc)
         return
 
     print(f"Success! Extracted {len(pdf_text)} characters.")
