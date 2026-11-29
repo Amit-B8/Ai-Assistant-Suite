@@ -21,6 +21,19 @@ class Page:
 class Document:
     name: str
     pages: tuple[Page, ...]
+    source_type: str = "pdf"
+
+    @property
+    def title(self):
+        return self.name
+
+    @property
+    def section_count(self):
+        return len(self.pages)
+
+    @property
+    def word_count(self):
+        return len(re.findall(r"\b\w+(?:['’-]\w+)*\b", self.text))
 
     @property
     def text(self):
