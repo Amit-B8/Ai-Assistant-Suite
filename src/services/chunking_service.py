@@ -1,12 +1,13 @@
 """Bounded overlapping text windows with original page references."""
 from dataclasses import dataclass
-from src.services.pdf_service import Document
+from src.services.pdf_service import Document, Page
 
 
 @dataclass(frozen=True)
 class Chunk:
     text: str
     pages: tuple[int, ...]
+    passages: tuple[Page, ...] = ()
 
     @property
     def context(self):
@@ -46,5 +47,7 @@ def chunk_document(document: Document, chunk_size: int = 6000, overlap: int = 60
         start = index * (chunk_size - overlap)
         end = start + len(window)
         pages = tuple(number for left, right, number in spans if left < end and right > start)
-        chunks.append(Chunk(window, pages))
+        passages = tuple(Page(number, text[max(start, left):min(end, right)])
+                         for left, right, number in spans if left < end and right > start)
+        chunks.append(Chunk(window, pages, passages))
     return chunks

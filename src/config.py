@@ -24,9 +24,9 @@ class Settings:
     retrieval_top_k: int = 3
 
     def __post_init__(self):
-        if self.provider not in {"ollama", "openai_compatible"}:
-            raise ValueError("LLM_PROVIDER must be ollama or openai_compatible.")
-        if not self.model.strip() or not self.base_url.startswith(("http://", "https://")):
+        if self.provider not in {"demo", "ollama", "openai_compatible"}:
+            raise ValueError("LLM_PROVIDER must be demo, ollama, or openai_compatible.")
+        if self.provider != "demo" and (not self.model.strip() or not self.base_url.startswith(("http://", "https://"))):
             raise ValueError("Set a model and a valid HTTP(S) LLM base URL.")
         if not 0 < self.timeout < float("inf"):
             raise ValueError("LLM_TIMEOUT must be positive and finite.")

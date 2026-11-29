@@ -3,6 +3,8 @@ import math
 import re
 from collections import Counter
 from src.config import Settings
+from src.core.presets import get_preset
+from src.services.demo_service import DemoRequest
 from src.services.chunking_service import Chunk, chunk_text
 from src.services.llm_service import LLMError, LLMService
 
@@ -40,9 +42,16 @@ def retrieve_chunks(chunks: list[Chunk], question: str, top_k: int = 3) -> list[
 
 
 class AssistantService:
-    def __init__(self, llm: LLMService | None = None, settings: Settings | None = None):
+    def __init__(self, llm: LLMService | None = None, settings: Settings | None = None, persona="General Reader"):
         self.settings = settings or Settings.from_env()
         self.llm = llm or LLMService(self.settings)
+        self.persona = persona
+        self.rules = RULES + f"Persona: {persona}. {get_preset(persona).instruction}\n"
+
+    def _json(self, prompt, request):
+        if self.settings.provider == "demo":
+            return self.llm.generate_json(prompt, demo_request=request)
+        return self.llm.generate_json(prompt)
 
     @staticmethod
     def _check(chunks):
@@ -53,7 +62,9 @@ class AssistantService:
         self._check(chunks)
         if mode not in MODES:
             raise ValueError("Summary mode must be brief, detailed, or bullet_points.")
-        notes = [self.llm.generate(RULES + f"Write {MODES[mode]}.\nDOCUMENT:\n{chunk.context}")
+        if self.settings.provider == "demo":
+            return self.llm.generate("", demo_request=DemoRequest("summary", chunks, mode=mode, persona=self.persona))
+        notes = [self.llm.generate(self.rules + f"Write {MODES[mode]}.\nDOCUMENT:\n{chunk.context}")
                  for chunk in chunks]
         if len(notes) == 1:
             return notes[0]
@@ -64,16 +75,18 @@ class AssistantService:
             if rounds > 8:
                 raise LLMError("Summary reduction exceeded eight rounds. Use a larger CHUNK_SIZE.")
             windows = chunk_text("\n\n".join(notes), budget, 0)
-            reduced = [self.llm.generate(RULES + "Compress these notes to at most "
+            reduced = [self.llm.generate(self.rules + "Compress these notes to at most "
                        f"{max(100, budget // 8)} characters. Preserve key facts.\nNOTES:\n{window}")
                        for window in windows]
             if len("\n\n".join(reduced)) >= len("\n\n".join(notes)):
                 raise LLMError("The model did not compress its notes. Try a larger CHUNK_SIZE or another model.")
             notes = reduced
-        return self.llm.generate(RULES + f"Combine these notes into {MODES[mode]}. "
+        return self.llm.generate(self.rules + f"Combine these notes into {MODES[mode]}. "
                                  "Remove overlap and repetition.\nNOTES:\n" + "\n\n".join(notes))
 
     def _study_context(self, chunks):
+        if self.settings.provider == "demo":
+            return ""  # The typed demo request receives the original chunks directly.
         if len(chunks) == 1:
             return chunks[0].context
         return self.summarize(chunks, "detailed")
@@ -87,10 +100,11 @@ class AssistantService:
         self._check(chunks)
         self._count(count)
         context = self._study_context(chunks)
-        data = self.llm.generate_json(RULES + f"Create exactly {count} multiple-choice questions. "
+        data = self._json(self.rules + f"Create exactly {count} multiple-choice questions. "
             'Schema: {"questions": [{"question": "...", "options": ["...", "...", "...", "..."], '
             '"answer": "exact text of one option", "explanation": "..."}]}. '
-            "Each question must have 4 distinct options.\nDOCUMENT:\n" + context)
+            "Each question must have 4 distinct options.\nDOCUMENT:\n" + context,
+            DemoRequest("quiz", chunks, count=count, persona=self.persona))
         items = data.get("questions") if isinstance(data, dict) else data
         if not isinstance(items, list) or len(items) != count:
             raise LLMError("The model returned the wrong number of quiz questions. Try again.")
@@ -104,21 +118,22 @@ class AssistantService:
                 or not all(isinstance(option, str) and option.strip() for option in options)
                 or len(set(options)) != 4 or item["answer"] not in options):
                 raise LLMError("The model returned an invalid quiz schema. Try again.")
-        return items
+        return [{key: item[key] for key in ("question", "options", "answer", "explanation")} for item in items]
 
     def generate_flashcards(self, chunks: list[Chunk], count=10) -> list[dict]:
         self._check(chunks)
         self._count(count)
-        data = self.llm.generate_json(RULES + f"Create exactly {count} study flashcards. "
+        data = self._json(self.rules + f"Create exactly {count} study flashcards. "
             'Schema: {"flashcards": [{"front": "question or term", "back": "answer or definition"}]}.\n'
-            "DOCUMENT:\n" + self._study_context(chunks))
+            "DOCUMENT:\n" + self._study_context(chunks),
+            DemoRequest("flashcards", chunks, count=count, persona=self.persona))
         items = data.get("flashcards") if isinstance(data, dict) else data
         if not isinstance(items, list) or len(items) != count:
             raise LLMError("The model returned the wrong number of flashcards. Try again.")
         if any(not isinstance(item, dict) or not all(isinstance(item.get(key), str) and item[key].strip()
                for key in ("front", "back")) for item in items):
             raise LLMError("The model returned an invalid flashcard schema. Try again.")
-        return items
+        return [{key: item[key] for key in ("front", "back")} for item in items]
 
     def answer_question(self, chunks: list[Chunk], question: str) -> dict:
         self._check(chunks)
@@ -129,11 +144,12 @@ class AssistantService:
         if not relevant:
             return refusal
         evidence = "\n\n".join(chunk.context for chunk in relevant)
-        data = self.llm.generate_json(RULES + 'Answer the question only from this evidence. '
+        data = self._json(self.rules + 'Answer the question only from this evidence. '
             'Schema: {"answer": "answer with [Page N] citations", "pages": [1]}. '
             'Use only page numbers from the evidence. If evidence is insufficient, say '
             '"I couldn\'t find that information in the document." and return an empty pages list.\n'
-            f"QUESTION: {question}\nEVIDENCE:\n{evidence}")
+            f"QUESTION: {question}\nEVIDENCE:\n{evidence}",
+            DemoRequest("qa", relevant, question=question, persona=self.persona))
         allowed = {page for chunk in relevant for page in chunk.pages}
         if (not isinstance(data, dict) or not isinstance(data.get("answer"), str)
             or not data["answer"].strip() or not isinstance(data.get("pages"), list)):

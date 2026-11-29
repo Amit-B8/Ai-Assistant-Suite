@@ -28,4 +28,5 @@ def test_cross_page_references_and_blank_page():
     chunks = chunk_document(document, 10, 2)
     assert chunks[0].pages == (1, 3)
     assert chunks[1].pages == (3,)
+    assert [(page.number, page.text) for page in chunks[0].passages] == [(1, "abcdef"), (3, "gh")]
     assert "Pages 1, 3" in chunks[0].context

@@ -5,6 +5,8 @@ from dataclasses import replace
 from typing import Iterator
 import requests
 from src.config import Settings
+from src.services.chunking_service import Chunk
+from src.services.demo_service import DemoRequest, generate_demo
 
 
 class LLMError(RuntimeError):
@@ -60,7 +62,13 @@ class LLMService:
             return LLMError("Cannot reach the LLM provider. Check its URL and that it is running.")
         return LLMError("The LLM provider returned a malformed or empty response.")
 
-    def generate(self, prompt: str, *, json_mode=False) -> str:
+    def generate(self, prompt: str, *, json_mode=False, demo_request: DemoRequest | None = None) -> str:
+        if self.settings.provider == "demo":
+            try:
+                result = generate_demo(demo_request or DemoRequest("summary", [Chunk(prompt, ())]))
+                return json.dumps(result, ensure_ascii=False) if json_mode or not isinstance(result, str) else result
+            except ValueError as exc:
+                raise LLMError(str(exc)) from exc
         try:
             with self._request(prompt, json_mode=json_mode) as response:
                 data = response.json()
@@ -76,8 +84,13 @@ class LLMService:
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
             raise self._error(exc) from exc
 
-    def stream(self, prompt: str) -> Iterator[str]:
+    def stream(self, prompt: str, *, demo_request: DemoRequest | None = None) -> Iterator[str]:
         """Yield NDJSON (Ollama) or SSE (chat completions) content safely."""
+        if self.settings.provider == "demo":
+            result = self.generate(prompt, demo_request=demo_request)
+            for start in range(0, len(result), 40):
+                yield result[start:start + 40]
+            return
         try:
             with self._request(prompt, stream=True) as response:
                 received = finished = False
@@ -116,7 +129,9 @@ class LLMService:
         except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
             raise self._error(exc) from exc
 
-    def generate_json(self, prompt: str):
+    def generate_json(self, prompt: str, *, demo_request: DemoRequest | None = None):
+        if self.settings.provider == "demo":
+            return parse_json_response(self.generate(prompt, json_mode=True, demo_request=demo_request))
         return parse_json_response(self.generate(prompt +
             "\nReturn only a valid JSON object, without markdown or commentary.", json_mode=True))
 
