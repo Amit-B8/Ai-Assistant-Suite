@@ -1,9 +1,8 @@
-"""Optional offline Streamlit interaction check, separate from fast unit tests.
-
+"""Offline browser-state checks using real Demo Mode and temporary local storage.
 Run from the repository root: python scripts/check_ui.py
-PDF extraction and AI outputs are mocked here; unit tests cover those services.
 """
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +11,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from streamlit.testing.v1 import AppTest
 from src.config import Settings
-from src.services.pdf_service import Document, Page
+from src.services.storage_service import list_sessions, load_session
+from src.ui.state import K
+
+TEXT = "Orion launches Monday. Maya owns testing. Budget is 500 dollars."
 
 
 def button(app, label):
@@ -21,75 +23,109 @@ def button(app, label):
 
 def check(app):
     assert not app.exception, [error.message for error in app.exception]
+    assert not app.error, [error.value for error in app.error]
 
 
 def main():
-    document = Document("guide.pdf", (Page(1, "Photosynthesis uses sunlight."), Page(2, "Gravity attracts mass.")))
-    upload = SimpleNamespace(name="guide.pdf", getvalue=lambda: b"first-pdf")
-    questions = [{"question": f"Question {index}?", "options": ["A", "B", "C", "D"],
-                  "answer": "A", "explanation": "The evidence supports A."} for index in range(3)]
-    cards = [{"front": f"Term {index}", "back": f"Meaning {index}"} for index in range(3)]
-    with (patch("src.config.Settings.from_env", return_value=Settings()),
-          patch("requests.sessions.Session.request", side_effect=AssertionError("Offline UI check attempted HTTP")),
-          patch("streamlit.file_uploader", return_value=None) as uploader,
-          patch("src.services.pdf_service.extract_document", return_value=document) as extract,
-          patch("src.services.assistant_service.AssistantService.summarize", return_value="A useful summary."),
-          patch("src.services.assistant_service.AssistantService.generate_quiz", return_value=questions),
-          patch("src.services.assistant_service.AssistantService.generate_flashcards", return_value=cards),
-          patch("src.services.assistant_service.AssistantService.answer_question",
-                return_value={"answer": "Sunlight [Page 1].", "pages": [1]})):
-        root = Path(__file__).resolve().parents[1]
+    root = Path(__file__).resolve().parents[1]
+    for filename in ("state.py", "sidebar.py", "tabs.py"):
+        assert (root / "src" / "ui" / filename).is_file()
+    with (tempfile.TemporaryDirectory() as folder,
+          patch("src.services.storage_service.SESSIONS_DIR", Path(folder)),
+          patch("src.config.Settings.from_env", return_value=Settings()),
+          patch("requests.sessions.Session.request", side_effect=AssertionError("UI attempted HTTP")),
+          patch("streamlit.file_uploader", return_value=None) as uploader):
         app = AppTest.from_file(str(root / "app.py"), default_timeout=10).run()
         check(app)
-        assert "Upload a text-based PDF" in app.info[0].value
-        uploader.return_value = upload
-        app.run()
+        assert any("paste text" in item.value for item in app.info)
+        assert app.selectbox(key="ui_provider").value == "demo"
+        app.selectbox(key="ui_provider").select("ollama").run()
+        app.selectbox(key="ui_provider").select("demo").run()
+        app.radio(key="ui_input_mode").set_value("Paste text").run()
+        app.text_input(key="ui_paste_title").set_value("Launch notes")
+        app.text_area(key="ui_pasted_text").set_value(TEXT)
+        button(app, "Load text").click().run()
         check(app)
         assert len(app.tabs) == 4
-        assert [metric.value for metric in app.metric] == ["2", "51", "1"]
+        assert app.session_state[K.DOCUMENT].title == "Launch notes"
+        metrics = {item.label: item.value for item in app.metric}
+        assert metrics["Words"] == "10" and metrics["Sections"] == "1"
+        assert metrics["Reading time (minutes)"] == "0.05"
         button(app, "Generate summary").click().run()
-        check(app)
-        assert app.session_state["study_summary"] == "A useful summary."
+        assert "Orion launches Monday." in app.session_state[K.SUMMARY]
+        app.selectbox(key="ui_persona").select("Professional").run()
+        assert K.SUMMARY not in app.session_state
+        button(app, "Generate summary").click().run()
+        assert "Executive takeaways" in app.session_state[K.SUMMARY]
         app.number_input(key="quiz_count").set_value(3).run()
         button(app, "Generate quiz").click().run()
         check(app)
-        assert len(app.radio) == 3 and all(radio.value is None for radio in app.radio)
+        assert len(app.radio) == 4  # Three questions plus the input-mode control.
         button(app, "Submit answers").click().run()
         assert any("Answer every question" in warning.value for warning in app.warning)
-        for radio in app.radio:
-            radio.set_value("A")
+        version = app.session_state[K.QUIZ_VERSION]
+        for index, question in enumerate(app.session_state[K.QUIZ]):
+            app.radio(key=f"study_answer_{version}_{index}").set_value(question["answer"])
         button(app, "Submit answers").click().run()
-        assert any("Score: 3/3 (100%)" in message.value for message in app.success)
+        assert any("Score: 3/3 (100%)" in item.value for item in app.success)
         app.number_input(key="card_count").set_value(3).run()
         button(app, "Generate flashcards").click().run()
         button(app, "Reveal answer").click().run()
-        assert app.session_state["study_card_revealed"] is True
+        assert app.session_state[K.CARD_REVEALED] is True
         button(app, "Next").click().run()
-        assert app.session_state["study_card_index"] == 1
-        assert app.session_state["study_card_revealed"] is False
-        app.chat_input[0].set_value("What does photosynthesis use?").run()
+        assert app.session_state[K.CARD_INDEX] == 1
+        assert app.session_state[K.CARD_REVEALED] is False
+        app.chat_input[0].set_value("Who owns testing?").run()
         check(app)
-        assert len(app.session_state["study_history"]) == 2
-        assert app.session_state["study_history"][1]["pages"] == [1]
-        assert app.session_state["study_summary"] == "A useful summary."
+        assert "Maya owns testing." in app.session_state[K.HISTORY][-1]["content"]
+        assert app.session_state[K.HISTORY][-1]["pages"] == [1]
         assert len(app.get("download_button")) == 4
-        assert extract.call_count == 1, "Reruns must not re-extract the same upload"
-        button(app, "Generate quiz").click().run()
-        assert all(radio.value is None for radio in app.radio)
-        assert "study_quiz_answers" not in app.session_state
-        uploader.return_value = SimpleNamespace(name="other.pdf", getvalue=lambda: b"other-pdf")
-        app.run()
+        summary = app.session_state[K.SUMMARY]
+        app.text_input(key="ui_session_name").set_value("Demo acceptance")
+        button(app, "Save session").click().run()
         check(app)
-        assert "study_summary" not in app.session_state
-        assert "study_quiz" not in app.session_state
-        assert "study_cards" not in app.session_state
-        assert app.session_state["study_history"] == []
-        uploader.return_value = None
-        app.run()
-        assert "study_document" not in app.session_state
+        saved = list_sessions()
+        assert len(saved) == 1 and saved[0]["label"] == "Demo acceptance"
+        assert load_session(saved[0]["id"])["workspace"]["document"]["word_count"] == 10
+        button(app, "Clear workspace").click().run()
+        assert K.DOCUMENT not in app.session_state
+        button(app, "Load session").click().run()
+        check(app)
+        assert app.session_state[K.SUMMARY] == summary
+        assert app.session_state[K.CARD_INDEX] == 1
+        assert len(app.session_state[K.HISTORY]) == 2
+        assert app.selectbox(key="ui_persona").value == "Professional"
+        assert any("Score: 3/3 (100%)" in item.value for item in app.success)
+        fresh = AppTest.from_file(str(root / "app.py"), default_timeout=10).run()
+        button(fresh, "Load session").click().run()
+        check(fresh)
+        assert fresh.session_state[K.SUMMARY] == summary
+        assert len(fresh.session_state[K.HISTORY]) == 2
+        assert fresh.number_input(key="quiz_count").value == 3
+        assert fresh.text_area(key="ui_pasted_text").value == TEXT
+        button(app, "Delete session").click().run()
+        assert list_sessions() == []
+        assert app.session_state[K.SUMMARY] == summary
+        app.radio(key="ui_input_mode").set_value("Upload file").run()
+        for extension in ("txt", "md"):
+            uploader.return_value = SimpleNamespace(name=f"notes.{extension}", getvalue=lambda: TEXT.encode())
+            app.run()
+            check(app)
+            assert app.session_state[K.DOCUMENT].source_type == extension
+            assert app.session_state[K.DOCUMENT].word_count == 10
+            assert K.SUMMARY not in app.session_state
+            button(app, "Generate summary").click().run()
+            assert "Orion launches Monday." in app.session_state[K.SUMMARY]
+        # Loading a saved workspace must beat an unchanged uploader on later reruns.
+        button(app, "Save session").click().run()
+        button(app, "Clear workspace").click().run()
+        button(app, "Load session").click().run()
+        button(app, "Generate quiz").click().run()
+        check(app)
+        assert K.SUMMARY in app.session_state and K.QUIZ in app.session_state
         legacy = AppTest.from_file(str(root / "src/main.py"), default_timeout=10).run()
         check(legacy)
-    print("UI checks passed: upload state, summary, quiz, cards, chat, downloads, reset, legacy launcher.")
+    print("UI checks passed: modular UI, Demo Mode, pasted text, TXT/MD, analytics, personas, quiz, cards, chat, exports, save/load/delete, legacy launcher.")
 
 
 if __name__ == "__main__":
